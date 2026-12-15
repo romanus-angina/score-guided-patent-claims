@@ -19,7 +19,11 @@ budget_usd:   # hard cap per provider, summed across every run under runs/
 
 llm:
   temperature: 0.0
+  # Crash-resume only. Keyed by run, patent, condition, iteration, stage, and attempt.
+  # A repeated prompt in a later iteration is a real API call.
   cache_enabled: true
+  # Dev-only content cache, keyed by the prompt. Leave false for the full run.
+  content_cache_enabled: false
   max_retries: 6
   backoff_base_s: 1.0
   backoff_max_s: 32.0
@@ -152,6 +156,9 @@ orchestrator:
   stagnation_floor: 0.5            # priority = headroom * (floor + span * stagnation)
   stagnation_span: 0.5
   # PRESERVE wins over IMPROVE when both would apply.
+  tabu_iterations: 3               # after a no-op, those IMPROVE targets are skipped for this many later iterations
+  forced_improve_headroom: 0.2     # lowest higher-is-better score with headroom above this is eligible to be forced
+  forced_improve_every: 3          # that metric is placed in IMPROVE at least once per this many iterations
 
 loop:
   max_iters: 30
@@ -160,12 +167,14 @@ loop:
   convergence_eps: 0.0
   convergence_patience: 3
   compliance_every: 10
+  noop_retries: 1                  # score-guided only: one extra edit with the next metrics after a no-op
 
 best_of_n:
   enabled: false
   temperature: 0.7                  # N independent drafts, N = max_iters, pick the highest U
 
 judge:
+  concurrency: 4                     # in-flight judge calls. The judge provider is separate from the generator.
   judge_context_tokens: 800         # title + summary are truncated to this many tokens
   gaming_b_delta: 0.05
   entity_match_threshold: 0.75
@@ -176,14 +185,26 @@ judge:
     - survives_101_112
 
 review:
-  n_manual: 10
+  n_manual: 6                        # 2 per domain
+  per_domain: 2
+  per_reviewer: 3                    # each reviewer sheet has 3 patents, plus one shared overlap patent
   seed: 425
 
 concurrency:
-  patents: 8
-  iters: 10
+  patents: 4
+  iters: 5
   levels: [1, 2, 4, 8]
   run_id: concurrency
+
+full_run:
+  run_id: main
+  preflight_run_id: preflight
+  preflight_iters: 3
+  concurrency: 8                     # patents in flight. Recorded in the run metadata.
+  max_iters: 20
+  fallback_iters: 15                 # used when the preflight projection exceeds the cap
+  projection_cap_minutes: 45
+  score_workers: 0                   # 0 means one process-pool worker per core
 
 smoke:
   iterations: 5

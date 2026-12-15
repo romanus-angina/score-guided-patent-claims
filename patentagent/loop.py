@@ -10,7 +10,6 @@ from patentagent.compiler import compile_edit, initial_messages, naive_messages
 from patentagent.compliance import constraint_lines, review_claim
 from patentagent.dkg import extract_dkg
 from patentagent.llm import BudgetExceeded, RunContext, call_llm, timed
-from patentagent.metrics import score_claim
 from patentagent.orchestrator import priority_vector
 from patentagent.storage import read_json, write_json
 
@@ -50,9 +49,9 @@ def ensure_initial(patent: dict[str, Any], dkg: dict[str, Any], run_ctx: RunCont
 
 
 def _score(claim: str, dkg: dict[str, Any], initial: str, run_ctx: RunContext, is_initial: bool) -> dict[str, Any]:
-    result = score_claim(claim, dkg, initial, run_ctx=run_ctx, is_initial=is_initial, config=run_ctx.config)
-    result.pop("parsed_claim", None)
-    return result
+    from patentagent.scoring_pool import score_if_pooled
+
+    return score_if_pooled(claim, dkg, initial, run_ctx, is_initial)
 
 
 def _usage(result) -> dict[str, Any]:
@@ -62,6 +61,52 @@ def _usage(result) -> dict[str, Any]:
         "cost_usd": result.cost_usd,
         "cache_hit": result.cache_hit,
     }
+
+
+def edit_outcome(changed: bool, previous_u: float, new_u: float) -> str:
+    if not changed:
+        return "no change"
+    return f"U changed by {new_u - previous_u:+.3f}"
+
+
+def _attempt_lines(attempts: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for attempt in attempts[-2:]:
+        targets = attempt.get("target_metrics") or []
+        outcome = str(attempt.get("outcome") or "")
+        if targets:
+            lines.append(f"Targets {', '.join(targets)}: {outcome}")
+        else:
+            lines.append(outcome)
+    return lines
+
+
+def _prior_attempts(state: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for step in state["iterations"]:
+        rows.extend(step.get("attempts") or [])
+    return rows
+
+
+def _tabu_metrics(state: dict[str, Any], iteration: int, span: int) -> list[str]:
+    banned: list[str] = []
+    for step in state["iterations"]:
+        for attempt in step.get("attempts") or []:
+            if not attempt.get("noop"):
+                continue
+            origin = int(attempt["iteration"])
+            if origin < iteration <= origin + span:
+                banned.extend(attempt.get("target_metrics") or [])
+    return banned
+
+
+def _improve_history(state: dict[str, Any]) -> list[list[str]]:
+    rows = []
+    for step in state["iterations"]:
+        priority = step.get("priority") or {}
+        if priority:
+            rows.append(list(priority.get("improve") or []))
+    return rows
 
 
 def _finalize(state: dict[str, Any]) -> dict[str, Any]:
@@ -141,49 +186,98 @@ def run_condition(
     eps = float(run_ctx.config["loop"]["convergence_eps"] if stop_eps is None else stop_eps)
     patience = int(run_ctx.config["loop"]["convergence_patience"])
     max_iters = int(run_ctx.config["loop"]["max_iters"])
+    noop_retries = int(run_ctx.config["loop"]["noop_retries"]) if condition == "score_guided" else 0
+    tabu_span = int(run_ctx.config["orchestrator"]["tabu_iterations"])
     for iteration in range(1, max_iters + 1):
         if iteration in {int(row["iteration"]) for row in state["iterations"]}:
             continue
         previous = state["iterations"][-1]
         claim = previous["claim"]
-        priority = None
+        previous_u = float(previous["scores"]["U"])
         iter_ctx = ctx.child(iteration=iteration)
-        if condition == "score_guided":
-            history = [row["scores"] for row in state["iterations"]]
-            with timed("orchestrate", iter_ctx):
-                priority = priority_vector(history, run_ctx.config)
-            messages = compile_edit(
-                patent,
-                claim,
-                dkg,
-                priority,
-                previous.get("components") or {},
-                state["constraints"],
-                iter_ctx,
+        attempts: list[dict[str, Any]] = []
+        tabu_extra: list[str] = []
+        retries_left = noop_retries
+        priority = None
+        scored: dict[str, Any] = {}
+        input_tokens = 0
+        output_tokens = 0
+        cost_usd = 0.0
+        while True:
+            slot = len(attempts)
+            if condition == "score_guided":
+                history = [row["scores"] for row in state["iterations"]]
+                with timed("orchestrate", iter_ctx):
+                    priority = priority_vector(
+                        history,
+                        run_ctx.config,
+                        tabu=_tabu_metrics(state, iteration, tabu_span) + tabu_extra,
+                        improve_history=_improve_history(state),
+                    )
+                messages = compile_edit(
+                    patent,
+                    claim,
+                    dkg,
+                    priority,
+                    previous.get("components") or {},
+                    state["constraints"],
+                    iter_ctx,
+                    recent_attempts=_attempt_lines(_prior_attempts(state) + attempts),
+                )
+                stage = "score_guided_refine"
+                targets = list(priority["improve"])
+            elif condition == "naive":
+                priority = None
+                messages = naive_messages(
+                    patent,
+                    claim,
+                    state["constraints"],
+                    recent_attempts=_attempt_lines(_prior_attempts(state) + attempts),
+                )
+                stage = "naive_refine"
+                targets = []
+            else:
+                raise ValueError(f"Unknown loop condition {condition}")
+            result = call_llm(stage, messages, "generator", iter_ctx, attempt=slot)
+            input_tokens += result.input_tokens
+            output_tokens += result.output_tokens
+            cost_usd += result.cost_usd
+            with timed("parse", iter_ctx):
+                edited = canonicalize_claim(result.text, run_ctx.config)
+            if not edited:
+                edited = claim
+            changed = edited != claim
+            scored = _score(edited, dkg, initial_claim, iter_ctx, False)
+            outcome = edit_outcome(changed, previous_u, float(scored["U"]))
+            attempts.append(
+                {
+                    "iteration": iteration,
+                    "attempt": slot,
+                    "target_metrics": targets,
+                    "noop": not changed,
+                    "outcome": outcome,
+                    "claim": edited,
+                }
             )
-            stage = "score_guided_refine"
-        elif condition == "naive":
-            messages = naive_messages(patent, claim, state["constraints"])
-            stage = "naive_refine"
-        else:
-            raise ValueError(f"Unknown loop condition {condition}")
-        result = call_llm(stage, messages, "generator", iter_ctx)
-        with timed("parse", iter_ctx):
-            edited = canonicalize_claim(result.text, run_ctx.config)
-        if not edited:
-            edited = claim
+            if changed or retries_left <= 0 or condition != "score_guided":
+                break
+            tabu_extra.extend(targets)
+            retries_left -= 1
+        edited = attempts[-1]["claim"]
         state["constraints"] = _maybe_comply(edited, iteration, state["constraints"], iter_ctx)
-        scored = _score(edited, dkg, initial_claim, iter_ctx, False)
         state["iterations"].append(
             {
                 "iteration": iteration,
                 "claim": edited,
                 "scores": {key: scored[key] for key in ("B", "N", "D", "F", "A", "K", "U")},
                 "components": scored["components"],
-                "input_tokens": result.input_tokens,
-                "output_tokens": result.output_tokens,
-                "cost_usd": result.cost_usd,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
                 "priority": priority,
+                "noop": bool(attempts[-1]["noop"]),
+                "outcome": attempts[-1]["outcome"],
+                "attempts": attempts,
             }
         )
         write_json(path, state)
@@ -280,7 +374,7 @@ def execute(
 ) -> None:
     conditions = resolve_conditions(condition, run_ctx.config)
     for index, patent in enumerate(patents, start=1):
-        print(f"[{index}/{len(patents)}] {patent['id']} {patent.get('domain')} {', '.join(conditions)}")
+        print(f"[{index}/{len(patents)}] {patent['id']} {patent.get('domain')} {', '.join(conditions)}", flush=True)
         try:
             run_patent(patent, run_ctx, conditions, stop_eps=stop_eps)
         except BudgetExceeded:
@@ -288,3 +382,66 @@ def execute(
         except Exception:
             logger.exception("Patent %s failed", patent.get("id"))
             raise
+
+
+async def execute_concurrent(
+    patents: list[dict[str, Any]],
+    run_ctx: RunContext,
+    condition: str,
+    concurrency: int,
+    stop_eps: float | None = None,
+) -> list[str]:
+    """Run patents from an interleaved queue. `concurrency` patents are in flight at once."""
+    import asyncio
+
+    conditions = resolve_conditions(condition, run_ctx.config)
+    queue: asyncio.Queue = asyncio.Queue()
+    for index, patent in enumerate(patents, start=1):
+        await queue.put((index, patent))
+    workers = max(1, concurrency)
+    for _ in range(workers):
+        await queue.put(None)
+    failures: list[str] = []
+    finished = 0
+    stop = asyncio.Event()
+    lock = asyncio.Lock()
+
+    async def worker() -> None:
+        nonlocal finished
+        while True:
+            item = await queue.get()
+            try:
+                if item is None:
+                    return
+                if stop.is_set():
+                    continue
+                index, patent = item
+                print(
+                    f"[{index}/{len(patents)}] {patent['id']} {patent.get('domain')} {', '.join(conditions)}",
+                    flush=True,
+                )
+                try:
+                    await asyncio.to_thread(run_patent, patent, run_ctx, conditions, stop_eps)
+                except BudgetExceeded:
+                    stop.set()
+                    raise
+                except Exception:
+                    logger.exception("Patent %s failed", patent.get("id"))
+                    failures.append(str(patent.get("id")))
+                    continue
+                async with lock:
+                    finished += 1
+                    print(f"finished {finished}/{len(patents)} {patent['id']} {patent.get('domain')}", flush=True)
+            finally:
+                queue.task_done()
+
+    tasks = [asyncio.create_task(worker()) for _ in range(workers)]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BudgetExceeded):
+            raise result
+        if isinstance(result, Exception):
+            raise result
+    if failures:
+        print(f"Patents that failed and were left unfinished: {', '.join(failures)}")
+    return failures

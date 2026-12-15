@@ -103,11 +103,32 @@ def run_e2(run_dir: Path, results: Path, config: dict, root: Path) -> dict:
     write_csv(results / "e2_criteria.csv", criterion_rows)
     length_rows = []
     coverage_rows = []
+    fields = (
+        "lenient_recall",
+        "lenient_precision",
+        "lenient_f1",
+        "strict_recall",
+        "strict_precision",
+        "strict_f1",
+    )
     for condition in ("single", "naive", "score_guided"):
         lengths = [float((row.get("lengths") or {}).get(condition) or 0) for row in rows if (row.get("lengths") or {}).get(condition) is not None]
-        covers = [float(value) for row in rows if (value := (row.get("coverage") or {}).get(condition)) is not None]
+        collected: dict[str, list[float]] = {field: [] for field in fields}
+        for row in rows:
+            value = (row.get("coverage") or {}).get(condition)
+            if isinstance(value, (int, float)):
+                collected["lenient_recall"].append(float(value))
+                continue
+            if not isinstance(value, dict):
+                continue
+            for field in fields:
+                if value.get(field) is not None:
+                    collected[field].append(float(value[field]))
+        record = {"condition": condition, "n": len(lengths)}
+        for field, values in collected.items():
+            record[field] = sum(values) / len(values) if values else None
         length_rows.append({"condition": condition, "mean_tokens": sum(lengths) / len(lengths) if lengths else None, "n": len(lengths)})
-        coverage_rows.append({"condition": condition, "mean_coverage": sum(covers) / len(covers) if covers else None, "n": len(covers)})
+        coverage_rows.append(record)
     write_csv(results / "e2_length.csv", length_rows)
     write_csv(results / "e2_coverage.csv", coverage_rows)
     flags = []
@@ -116,9 +137,17 @@ def run_e2(run_dir: Path, results: Path, config: dict, root: Path) -> dict:
             flags.append({"patent_id": judgment["patent_id"], **flag})
     write_csv(results / "e2_gaming.csv", flags or [{"patent_id": "", "note": "none"}])
     _gaming_examples(run_dir, flags, results / "gaming_examples.md")
+    identical = sum(
+        1
+        for row in rows
+        for comparison in row.get("comparisons") or []
+        if comparison.get("identical")
+    )
     kappa = _kappa(run_dir, root, results)
+    print(f"Identical-claim ties: {identical}")
     return {
         "pairs": summary,
+        "n_identical_ties": identical,
         "n_gaming_flags": len(flags),
         "mean_length": length_rows,
         "mean_coverage": coverage_rows,

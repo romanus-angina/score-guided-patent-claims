@@ -77,6 +77,17 @@ def _print_cost(run_id: str) -> None:
     print(f"  total: ${sum(spent.values()):.4f}")
 
 
+def _noop_count(state: dict) -> int:
+    total = 0
+    for row in state.get("iterations") or []:
+        attempts = row.get("attempts") or []
+        if attempts:
+            total += sum(1 for item in attempts if item.get("noop"))
+        elif row.get("noop"):
+            total += 1
+    return total
+
+
 def _print_trajectory(run_id: str) -> None:
     from patentagent.storage import read_json
 
@@ -85,17 +96,22 @@ def _print_trajectory(run_id: str) -> None:
     if not paths:
         print("No score_guided trajectory was written.")
         return
-    state = read_json(paths[0])
-    print(f"Trajectory {state.get('patent_id')} ({state.get('domain')})")
-    print(f"{'iter':>4} {'U':>7} {'B':>7} {'N':>7} {'D':>7} {'F':>7} {'A':>7} {'K':>7}")
-    for row in state.get("iterations") or []:
-        scores = row["scores"]
-        print(
-            f"{row['iteration']:4d} {scores['U']:7.3f} {scores['B']:7.3f} {scores['N']:7.3f} "
-            f"{scores['D']:7.3f} {scores['F']:7.3f} {scores['A']:7.3f} {scores['K']:7.3f}"
-        )
-    print(f"best U {state.get('best_u')} at iteration {state.get('best_iteration')}")
-    print(state.get("best_claim"))
+    for path in paths:
+        state = read_json(path)
+        print(f"Trajectory {state.get('patent_id')} ({state.get('domain')})")
+        print(f"{'iter':>4} {'U':>7} {'B':>7} {'N':>7} {'D':>7} {'F':>7} {'A':>7} {'K':>7}")
+        for row in state.get("iterations") or []:
+            scores = row["scores"]
+            print(
+                f"{row['iteration']:4d} {scores['U']:7.3f} {scores['B']:7.3f} {scores['N']:7.3f} "
+                f"{scores['D']:7.3f} {scores['F']:7.3f} {scores['A']:7.3f} {scores['K']:7.3f}"
+            )
+        print(f"best U {state.get('best_u')} at iteration {state.get('best_iteration')}")
+        patent_dir = path.parent
+        for condition in ("naive", "score_guided"):
+            condition_path = patent_dir / f"{condition}.json"
+            if condition_path.exists():
+                print(f"  noop {condition}: {_noop_count(read_json(condition_path))}")
 
 
 @app.command("estimate-cost")
@@ -153,6 +169,20 @@ def dkg_inspect(
     print(format_inspection(read_json(path)))
 
 
+@app.command("full-run")
+def full_run() -> None:
+    """Preflight, then the one-hour concurrent run, judge, and concurrency sweep."""
+    from patentagent.fullrun import run_full
+
+    _require("generator")
+    _require("judge")
+    try:
+        run_full(_config(), _root())
+    except BudgetExceeded as exc:
+        _abort(_ctx(str(_config()["full_run"]["run_id"])), exc)
+        raise typer.Exit(code=2) from exc
+
+
 @app.command()
 def run(
     condition: str = typer.Option("all", "--condition"),
@@ -173,7 +203,7 @@ def run(
 
 
 @app.command()
-def smoke() -> None:
+def smoke(run_id: str | None = typer.Option(None, "--run-id")) -> None:
     """Three patents, few iterations, all conditions, then the judge."""
     from patentagent.data import load_patents
     from patentagent.judge import judge_run
@@ -191,7 +221,7 @@ def smoke() -> None:
     config["loop"]["max_iters"] = int(config["smoke"]["iterations"])
     config["loop"]["convergence_eps"] = 0.0
     selected = _smoke_patents(load_patents(_root()))
-    ctx = _ctx(str(config["smoke"]["run_id"]), config)
+    ctx = _ctx(run_id or str(config["smoke"]["run_id"]), config)
     try:
         execute(selected, ctx, "all")
         judge_run(selected, ctx)

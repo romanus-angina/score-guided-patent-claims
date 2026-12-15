@@ -71,22 +71,49 @@ def _one_sync(patent: dict[str, Any], ctx: RunContext) -> None:
     run_condition(patent, dkg, initial_claim, "score_guided", ctx, stop_eps=0.0)
 
 
-def sweep(patents: list[dict[str, Any]], run_ctx: RunContext) -> dict[str, Any]:
+async def sweep_async(
+    patents: list[dict[str, Any]],
+    run_ctx: RunContext,
+    setup_from: RunContext | None = None,
+) -> dict[str, Any]:
+    """Score-guided sweep. Scoring uses the process pool only; there is no inline-scoring arm."""
     settings = run_ctx.config["concurrency"]
     chosen = patents[: int(settings["patents"])]
     if len(chosen) < int(settings["patents"]):
         print(f"Only {len(chosen)} patents are available; the config asked for {settings['patents']}.")
     setup = run_ctx.child(run_id=f"{settings['run_id']}_setup")
+    if setup_from is not None:
+        _copy_setup(setup_from, setup, chosen)
     for patent in chosen:
-        dkg = extract_dkg(patent, setup)
-        ensure_initial(patent, dkg, setup)
+        if not dkg_path(setup, str(patent["id"])).exists():
+            dkg = extract_dkg(patent, setup)
+            ensure_initial(patent, dkg, setup)
+        elif not (setup.run_dir() / "patents" / str(patent["id"]) / "initial.json").exists():
+            from patentagent.storage import read_json
+
+            dkg = read_json(dkg_path(setup, str(patent["id"])))
+            ensure_initial(patent, dkg, setup)
     levels = []
     for level in settings["levels"]:
-        print(f"Concurrency {level}")
-        levels.append(asyncio.run(_level(int(level), chosen, run_ctx, setup)))
-        print(levels[-1])
-    summary = {"levels": levels}
+        print(f"Concurrency {level}", flush=True)
+        row = await _level(int(level), chosen, run_ctx, setup)
+        levels.append(row)
+        print(row, flush=True)
+    summary = {"levels": levels, "scoring": "process_pool"}
     path = run_ctx.resolved_root() / "runs" / settings["run_id"] / "summary.json"
     write_json(path, summary)
     print(f"Wrote {path}")
     return summary
+
+
+def sweep(patents: list[dict[str, Any]], run_ctx: RunContext, setup_from: RunContext | None = None) -> dict[str, Any]:
+    from patentagent.scoring_pool import pool_workers, start_scoring_pool, stop_scoring_pool
+
+    started_here = pool_workers() == 0
+    if started_here:
+        start_scoring_pool()
+    try:
+        return asyncio.run(sweep_async(patents, run_ctx, setup_from=setup_from))
+    finally:
+        if started_here:
+            stop_scoring_pool()

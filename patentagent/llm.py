@@ -30,6 +30,8 @@ logger = logging.getLogger("patentagent.llm")
 
 _TRACKERS: dict[str, "BudgetTracker"] = {}
 _TRACKERS_LOCK = threading.Lock()
+_SEEN_PROMPTS: dict[str, set[str]] = {}
+_SEEN_LOCK = threading.Lock()
 
 _KEY_NAMES = {
     "openai": "OPENAI_API_KEY",
@@ -58,6 +60,7 @@ class LLMResult:
     output_tokens: int
     cost_usd: float
     cache_hit: bool
+    would_have_cached: bool
     latency_s: float
     retries: int
     rate_limit_wait_s: float
@@ -202,6 +205,8 @@ def get_budget_tracker(root: Path, caps: dict[str, Any]) -> BudgetTracker:
 def reset_budget_trackers() -> None:
     with _TRACKERS_LOCK:
         _TRACKERS.clear()
+    with _SEEN_LOCK:
+        _SEEN_PROMPTS.clear()
 
 
 def _load_env(root: Path) -> None:
@@ -214,7 +219,7 @@ def _require_key(provider: str) -> None:
         raise RuntimeError(f"Missing {name} in the environment or .env. No request was sent.")
 
 
-def _cache_key(model: str, messages: list[dict], temperature: float | None, response_format: Any) -> str:
+def _content_key(model: str, messages: list[dict], temperature: float | None, response_format: Any) -> str:
     payload = {
         "model": model,
         "messages": messages,
@@ -225,8 +230,57 @@ def _cache_key(model: str, messages: list[dict], temperature: float | None, resp
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _cache_path(run_ctx: RunContext, key: str) -> Path:
+def _resume_key(run_ctx: RunContext, stage: str, attempt: int) -> str:
+    payload = {
+        "run_id": run_ctx.run_id,
+        "patent_id": run_ctx.patent_id,
+        "condition": run_ctx.condition,
+        "iteration": run_ctx.iteration,
+        "stage": stage,
+        "attempt": attempt,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _content_path(run_ctx: RunContext, key: str) -> Path:
     return run_ctx.cache_dir() / f"{key}.json"
+
+
+def _resume_path(run_ctx: RunContext, key: str) -> Path:
+    return run_ctx.run_dir() / "resume" / f"{key}.json"
+
+
+def _load_seen_prompts(run_ctx: RunContext) -> set[str]:
+    found: set[str] = set()
+    path = run_ctx.run_dir() / "calls.jsonl"
+    if not path.exists():
+        return found
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        digest = record.get("prompt_hash")
+        if digest:
+            found.add(str(digest))
+    return found
+
+
+def _remember_prompt(run_ctx: RunContext, prompt_hash: str) -> bool:
+    """True when this prompt hash was already logged in the same run."""
+    key = str(run_ctx.run_dir())
+    with _SEEN_LOCK:
+        seen = _SEEN_PROMPTS.get(key)
+        if seen is None:
+            seen = _load_seen_prompts(run_ctx)
+            _SEEN_PROMPTS[key] = seen
+        repeated = prompt_hash in seen
+        seen.add(prompt_hash)
+        return repeated
 
 
 def _read_cache(path: Path) -> dict[str, Any] | None:
@@ -505,8 +559,27 @@ def _note_temperature(run_ctx: RunContext, model: str) -> None:
         path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
 
 
-def _log_call(run_ctx: RunContext, record: dict[str, Any]) -> None:
+def _note_judge_sampling(run_ctx: RunContext) -> None:
+    path = run_ctx.run_dir() / "metadata.json"
+    ensure_dir(path.parent)
+    lock = FileLock(str(path) + ".lock")
+    with lock:
+        current: dict[str, Any] = {}
+        if path.exists():
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                current = {}
+        current["judge_sampling"] = "default_temperature"
+        path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+
+
+def _log_call(run_ctx: RunContext, record: dict[str, Any], prompt_hash: str) -> bool:
+    repeated = _remember_prompt(run_ctx, prompt_hash)
+    record["prompt_hash"] = prompt_hash
+    record["would_have_cached"] = repeated
     append_jsonl(run_ctx.run_dir() / "calls.jsonl", record)
+    return repeated
 
 
 def _base_record(run_ctx: RunContext, stage: str, model: str) -> dict[str, Any]:
@@ -524,6 +597,9 @@ def _base_record(run_ctx: RunContext, stage: str, model: str) -> dict[str, Any]:
         "output_tokens": 0,
         "cost_usd": 0.0,
         "cache_hit": False,
+        "would_have_cached": False,
+        "prompt_hash": None,
+        "attempt": 0,
         "retries": 0,
         "rate_limit_wait_s": 0.0,
         "error": None,
@@ -591,6 +667,7 @@ def call_llm(
     response_format: Any = None,
     temperature: float | None = None,
     *,
+    attempt: int = 0,
     _allow_repair: bool = True,
 ) -> LLMResult:
     _load_env(run_ctx.resolved_root())
@@ -598,47 +675,65 @@ def call_llm(
         raise KeyError(f"Unknown model role {model_role}")
     model = run_ctx.config["models"][model_role]
     llm_cfg = run_ctx.config["llm"]
-    requested_temperature = float(llm_cfg["temperature"]) if temperature is None else float(temperature)
+    # The judge model rejects temperature. Leave sampling at the provider default.
+    if model_role == "judge":
+        requested_temperature = None
+        _note_judge_sampling(run_ctx)
+    elif temperature is None:
+        requested_temperature = float(llm_cfg["temperature"])
+    else:
+        requested_temperature = float(temperature)
     max_tokens = int(llm_cfg["max_tokens"].get(stage, llm_cfg["max_tokens"]["default"]))
-    key = _cache_key(model, messages, requested_temperature, response_format)
-    cache_on = bool(llm_cfg.get("cache_enabled", True))
+    prompt_hash = _content_key(model, messages, requested_temperature, response_format)
+    resume_on = bool(llm_cfg.get("cache_enabled", True))
+    content_on = bool(llm_cfg.get("content_cache_enabled", False))
 
-    if cache_on:
+    def _from_disk(cached: dict[str, Any], started: float, t_start: str) -> LLMResult:
+        latency = time.perf_counter() - started
+        record = _base_record(run_ctx, stage, model)
+        record.update(
+            {
+                "t_start": t_start,
+                "t_end": _utcnow(),
+                "latency_s": latency,
+                "input_tokens": int(cached.get("input_tokens") or 0),
+                "output_tokens": int(cached.get("output_tokens") or 0),
+                "cost_usd": 0.0,
+                "cache_hit": True,
+                "attempt": attempt,
+                "retries": 0,
+                "rate_limit_wait_s": 0.0,
+                "error": None,
+            }
+        )
+        repeated = _log_call(run_ctx, record, prompt_hash)
+        return LLMResult(
+            text=str(cached.get("text") or ""),
+            model=model,
+            input_tokens=record["input_tokens"],
+            output_tokens=record["output_tokens"],
+            cost_usd=0.0,
+            cache_hit=True,
+            would_have_cached=repeated,
+            latency_s=latency,
+            retries=0,
+            rate_limit_wait_s=0.0,
+            temperature_applied=bool(cached.get("temperature_applied", True)),
+            parsed=cached.get("parsed"),
+        )
+
+    lookups: list[Path] = []
+    if resume_on:
+        lookups.append(_resume_path(run_ctx, _resume_key(run_ctx, stage, attempt)))
+    if content_on:
+        lookups.append(_content_path(run_ctx, prompt_hash))
+    if lookups:
         started = time.perf_counter()
         t_start = _utcnow()
-        cached = _read_cache(_cache_path(run_ctx, key))
-        if cached is not None:
-            latency = time.perf_counter() - started
-            record = _base_record(run_ctx, stage, model)
-            record.update(
-                {
-                    "t_start": t_start,
-                    "t_end": _utcnow(),
-                    "latency_s": latency,
-                    "input_tokens": int(cached.get("input_tokens") or 0),
-                    "output_tokens": int(cached.get("output_tokens") or 0),
-                    "cost_usd": 0.0,
-                    "cache_hit": True,
-                    "retries": 0,
-                    "rate_limit_wait_s": 0.0,
-                    "error": None,
-                }
-            )
-            _log_call(run_ctx, record)
-            parsed = cached.get("parsed")
-            return LLMResult(
-                text=str(cached.get("text") or ""),
-                model=model,
-                input_tokens=record["input_tokens"],
-                output_tokens=record["output_tokens"],
-                cost_usd=0.0,
-                cache_hit=True,
-                latency_s=latency,
-                retries=0,
-                rate_limit_wait_s=0.0,
-                temperature_applied=bool(cached.get("temperature_applied", True)),
-                parsed=parsed,
-            )
+        for path in lookups:
+            cached = _read_cache(path)
+            if cached is not None:
+                return _from_disk(cached, started, t_start)
 
     encoding = llm_cfg["encoding"]
     input_est = count_messages(messages, encoding, int(llm_cfg["token_overhead_per_message"]))
@@ -669,10 +764,11 @@ def call_llm(
                 "t_start": t_start,
                 "t_end": _utcnow(),
                 "latency_s": latency,
+                "attempt": attempt,
                 "error": f"{type(exc).__name__}: {exc}",
             }
         )
-        _log_call(run_ctx, record)
+        _log_call(run_ctx, record, prompt_hash)
         raise
 
     if completion.input_tokens == 0 and completion.output_tokens == 0 and completion.text:
@@ -692,12 +788,19 @@ def call_llm(
             "output_tokens": completion.output_tokens,
             "cost_usd": actual,
             "cache_hit": False,
+            "attempt": attempt,
             "retries": retries,
             "rate_limit_wait_s": wait_s,
             "error": None,
         }
     )
-    _log_call(run_ctx, record)
+    repeated = _log_call(run_ctx, record, prompt_hash)
+
+    def _store(payload: dict[str, Any]) -> None:
+        if resume_on:
+            _write_cache(_resume_path(run_ctx, _resume_key(run_ctx, stage, attempt)), payload)
+        if content_on:
+            _write_cache(_content_path(run_ctx, prompt_hash), payload)
 
     parsed: Any = None
     if response_format is not None:
@@ -723,11 +826,11 @@ def call_llm(
                 run_ctx,
                 response_format=response_format,
                 temperature=requested_temperature,
+                attempt=attempt,
                 _allow_repair=False,
             )
-            if cache_on and repaired.parsed is not None:
-                _write_cache(
-                    _cache_path(run_ctx, key),
+            if repaired.parsed is not None:
+                _store(
                     {
                         "text": repaired.text,
                         "parsed": repaired.parsed,
@@ -735,22 +838,20 @@ def call_llm(
                         "input_tokens": completion.input_tokens,
                         "output_tokens": completion.output_tokens,
                         "temperature_applied": temp_applied and repaired.temperature_applied,
-                    },
+                    }
                 )
             return repaired
 
-    if cache_on:
-        _write_cache(
-            _cache_path(run_ctx, key),
-            {
-                "text": completion.text,
-                "parsed": parsed,
-                "model": model,
-                "input_tokens": completion.input_tokens,
-                "output_tokens": completion.output_tokens,
-                "temperature_applied": temp_applied,
-            },
-        )
+    _store(
+        {
+            "text": completion.text,
+            "parsed": parsed,
+            "model": model,
+            "input_tokens": completion.input_tokens,
+            "output_tokens": completion.output_tokens,
+            "temperature_applied": temp_applied,
+        }
+    )
     return LLMResult(
         text=completion.text,
         model=model,
@@ -758,6 +859,7 @@ def call_llm(
         output_tokens=completion.output_tokens,
         cost_usd=actual,
         cache_hit=False,
+        would_have_cached=repeated,
         latency_s=latency,
         retries=retries,
         rate_limit_wait_s=wait_s,

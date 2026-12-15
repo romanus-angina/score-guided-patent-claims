@@ -19,7 +19,12 @@ def _contribution(metric: str, score: float, higher_is_better: set[str]) -> floa
     return score if metric in higher_is_better else 1.0 - score
 
 
-def priority_vector(history: list[dict[str, float]], config: dict[str, Any]) -> dict[str, Any]:
+def priority_vector(
+    history: list[dict[str, float]],
+    config: dict[str, Any],
+    tabu: list[str] | None = None,
+    improve_history: list[list[str]] | None = None,
+) -> dict[str, Any]:
     settings = config["orchestrator"]
     metrics = list(settings["metrics"])
     higher = set(settings["higher_is_better"])
@@ -57,8 +62,11 @@ def priority_vector(history: list[dict[str, float]], config: dict[str, Any]) -> 
             )
             if delta < -drop:
                 preserve.append(metric)
+    tabu_set = set(tabu or [])
     ranked = sorted(metrics, key=lambda metric: (-priority[metric], metrics.index(metric)))
-    improve = [metric for metric in ranked if metric not in preserve][: int(settings["n_improve"])]
+    improve = [
+        metric for metric in ranked if metric not in preserve and metric not in tabu_set
+    ][: int(settings["n_improve"])]
     labels = {}
     for metric in metrics:
         if metric in preserve:
@@ -67,6 +75,28 @@ def priority_vector(history: list[dict[str, float]], config: dict[str, Any]) -> 
             labels[metric] = "IMPROVE"
         else:
             labels[metric] = "HOLD"
+    # After tabu, keep the weakest higher-is-better metric in IMPROVE at least once per window.
+    # Lowest raw score, not lowest contribution, so F (not K) is selected on the valve claim.
+    threshold = float(settings["forced_improve_headroom"])
+    eligible = [
+        metric
+        for metric in metrics
+        if metric in higher
+        and headroom[metric] > threshold
+        and metric not in preserve
+        and metric not in tabu_set
+    ]
+    forced = None
+    if eligible:
+        forced = min(eligible, key=lambda metric: (float(current[metric]), metrics.index(metric)))
+        every = int(settings["forced_improve_every"])
+        recent = (improve_history or [])[-(every - 1) :] if every > 1 else []
+        if not any(forced in prior for prior in recent):
+            if forced not in improve:
+                improve.append(forced)
+            labels[forced] = "IMPROVE"
+        else:
+            forced = None
     return {
         "labels": labels,
         "headroom": headroom,
@@ -74,4 +104,6 @@ def priority_vector(history: list[dict[str, float]], config: dict[str, Any]) -> 
         "priority": priority,
         "improve": improve,
         "preserve": preserve,
+        "tabu": [metric for metric in metrics if metric in tabu_set],
+        "forced": forced,
     }

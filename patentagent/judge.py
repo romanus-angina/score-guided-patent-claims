@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from patentagent.data import load_held_out
-from patentagent.llm import RunContext, call_llm
+from patentagent.claim import canonicalize_claim
+from patentagent.llm import RunContext, _note_judge_sampling, call_llm
 from patentagent.metrics.features import ElementCache, as_vector, build_features, iter_entities
 from patentagent.storage import read_json, write_json
 from patentagent.tokens import count_tokens, truncate_tokens
@@ -72,32 +72,74 @@ def _entities(text: str, config: dict[str, Any]) -> list[dict[str, Any]]:
     return iter_entities(features)
 
 
-def coverage(generated: str, filed: str, config: dict[str, Any]) -> float | None:
-    if not filed.strip():
-        return None
-    source = _entities(filed, config)
-    target = _entities(generated, config)
+def _lemma_match(entity: dict[str, Any], other: dict[str, Any], threshold: float) -> bool:
+    del threshold
+    return bool(entity.get("lemma")) and entity.get("lemma") == other.get("lemma")
+
+
+def _lenient_match(entity: dict[str, Any], other: dict[str, Any], threshold: float) -> bool:
+    if entity.get("norm") == other.get("norm") or (
+        entity.get("lemma") and entity.get("lemma") == other.get("lemma")
+    ):
+        return True
+    vector = as_vector(entity)
+    other_vector = as_vector(other)
+    return bool(vector.size) and other_vector.shape == vector.shape and float(vector @ other_vector) >= threshold
+
+
+def _rate(source: list[dict[str, Any]], target: list[dict[str, Any]], predicate) -> float | None:
     if not source:
         return None
-    threshold = float(config["judge"]["entity_match_threshold"])
-    hits = 0
-    for entity in source:
-        if any(entity["norm"] == other["norm"] or entity["lemma"] == other["lemma"] for other in target):
-            hits += 1
-            continue
-        vector = as_vector(entity)
-        matched = False
-        for other in target:
-            other_vector = as_vector(other)
-            if vector.size and other_vector.shape == vector.shape and float(vector @ other_vector) >= threshold:
-                matched = True
-                break
-        if matched:
-            hits += 1
+    hits = sum(1 for entity in source if any(predicate(entity, other) for other in target))
     return hits / len(source)
 
 
+def _f1(precision: float | None, recall: float | None) -> float | None:
+    if precision is None or recall is None:
+        return None
+    if precision + recall == 0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def coverage_from_entities(
+    generated: list[dict[str, Any]],
+    filed: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> dict[str, float | None]:
+    threshold = float(config["judge"]["entity_match_threshold"])
+
+    def pack(matcher) -> dict[str, float | None]:
+        # Recall: filed Claim 1 entities found in the generated claim.
+        # Precision: generated entities found in filed Claim 1.
+        recall = _rate(filed, generated, lambda entity, other: matcher(entity, other, threshold))
+        precision = _rate(generated, filed, lambda entity, other: matcher(entity, other, threshold))
+        return {"recall": recall, "precision": precision, "f1": _f1(precision, recall)}
+
+    lenient = pack(_lenient_match)
+    strict = pack(_lemma_match)
+    return {
+        "lenient_recall": lenient["recall"],
+        "lenient_precision": lenient["precision"],
+        "lenient_f1": lenient["f1"],
+        "strict_recall": strict["recall"],
+        "strict_precision": strict["precision"],
+        "strict_f1": strict["f1"],
+    }
+
+
+def coverage_report(generated: str, filed: str, config: dict[str, Any]) -> dict[str, float | None]:
+    if not generated.strip() or not filed.strip():
+        return coverage_from_entities([], [], config)
+    return coverage_from_entities(_entities(generated, config), _entities(filed, config), config)
+
+
+def _same_claim(left: str, right: str, config: dict[str, Any]) -> bool:
+    return canonicalize_claim(left, config) == canonicalize_claim(right, config)
+
+
 def _claim_for(state: dict[str, Any], condition: str) -> str:
+    # The judged score-guided claim is the best-U claim. Final vs best-U is not a judge pair.
     if condition == "score_guided":
         return str(state.get("best_claim") or "")
     return str(state.get("final_claim") or "")
@@ -130,13 +172,26 @@ def judge_patent(patent: dict[str, Any], run_ctx: RunContext, held: dict[str, An
     lengths = {name: count_tokens(text, encoding) for name, text in claims.items()}
     filed = str((held.get(patent_id) or {}).get("claim_1") or "")
     cover = {
-        name: coverage(text, filed, run_ctx.config) if text else None
+        name: coverage_report(text, filed, run_ctx.config) if text else None
         for name, text in claims.items()
     }
     comparisons = []
+    identical_ties = 0
     for left, right in PAIRS:
         if not claims.get(left) or not claims.get(right):
-            comparisons.append({"pair": [left, right], "winner": None, "skipped": True})
+            comparisons.append({"pair": [left, right], "winner": None, "skipped": True, "identical": False})
+            continue
+        if _same_claim(claims[left], claims[right], run_ctx.config):
+            identical_ties += 1
+            comparisons.append(
+                {
+                    "pair": [left, right],
+                    "winner": "tie",
+                    "orders": [],
+                    "skipped": False,
+                    "identical": True,
+                }
+            )
             continue
         orders = []
         for order, (first, second) in enumerate(((left, right), (right, left)), start=1):
@@ -164,7 +219,9 @@ def judge_patent(patent: dict[str, Any], run_ctx: RunContext, held: dict[str, An
                 logger.warning("Judge failed for %s order %s: %s", patent_id, order, exc)
                 orders.append({"a": first, "b": second, "winner_label": "tie", "error": str(exc), "raw": None})
         winner = _pair_winner(orders[0]["winner_label"], orders[1]["winner_label"], left, right)
-        comparisons.append({"pair": [left, right], "winner": winner, "orders": orders, "skipped": False})
+        comparisons.append(
+            {"pair": [left, right], "winner": winner, "orders": orders, "skipped": False, "identical": False}
+        )
     guided = _load_condition(run_ctx, patent_id, "score_guided") or {}
     iterations = guided.get("iterations") or []
     initial_b = float(iterations[0]["scores"]["B"]) if iterations else None
@@ -196,9 +253,11 @@ def judge_patent(patent: dict[str, Any], run_ctx: RunContext, held: dict[str, An
         "domain": patent.get("domain"),
         "finished": True,
         "claims": claims,
+        "judged_score_guided": "best_u",
         "lengths": lengths,
         "coverage": cover,
         "comparisons": comparisons,
+        "n_identical_ties": identical_ties,
         "gaming_flags": flags,
         "b_initial": initial_b,
         "b_best": best_b,
@@ -207,8 +266,32 @@ def judge_patent(patent: dict[str, Any], run_ctx: RunContext, held: dict[str, An
     return payload
 
 
-def judge_run(patents: list[dict[str, Any]], run_ctx: RunContext) -> None:
+def _judge_concurrency(run_ctx: RunContext) -> int:
+    return max(1, int(run_ctx.config["judge"].get("concurrency") or 1))
+
+
+async def judge_run_async(patents: list[dict[str, Any]], run_ctx: RunContext) -> None:
+    import asyncio
+
+    from patentagent.data import load_held_out
+
+    _note_judge_sampling(run_ctx)
     held = load_held_out(run_ctx.resolved_root())
-    for index, patent in enumerate(patents, start=1):
-        print(f"[judge {index}/{len(patents)}] {patent['id']}")
-        judge_patent(patent, run_ctx, held)
+    semaphore = asyncio.Semaphore(_judge_concurrency(run_ctx))
+    identical = 0
+
+    async def one(index: int, patent: dict[str, Any]) -> dict[str, Any]:
+        async with semaphore:
+            print(f"[judge {index}/{len(patents)}] {patent['id']}", flush=True)
+            return await asyncio.to_thread(judge_patent, patent, run_ctx, held)
+
+    payloads = await asyncio.gather(*(one(index, patent) for index, patent in enumerate(patents, start=1)))
+    for payload in payloads:
+        identical += int(payload.get("n_identical_ties") or 0)
+    print(f"Identical-claim ties (no judge call): {identical}")
+
+
+def judge_run(patents: list[dict[str, Any]], run_ctx: RunContext) -> None:
+    import asyncio
+
+    asyncio.run(judge_run_async(patents, run_ctx))

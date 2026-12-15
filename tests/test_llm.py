@@ -48,6 +48,7 @@ def test_cost_uses_config_prices_and_logs(ctx, monkeypatch):
         "output_tokens",
         "cost_usd",
         "cache_hit",
+        "would_have_cached",
         "retries",
         "rate_limit_wait_s",
         "error",
@@ -69,6 +70,61 @@ def test_cache_hit_costs_zero(ctx, monkeypatch):
     assert first.cache_hit is False
     assert second.cache_hit is True
     assert second.cost_usd == 0
+
+
+def test_later_iteration_repeats_the_api_call(ctx, monkeypatch):
+    calls = {"n": 0}
+
+    def fake(*args, **kwargs):
+        calls["n"] += 1
+        return _ok(text=f"claim {calls['n']}")
+
+    monkeypatch.setattr("patentagent.llm.dispatch_completion", fake)
+    messages = [{"role": "user", "content": "same"}]
+    first = call_llm("naive_refine", messages, "generator", ctx)
+    second = call_llm("naive_refine", messages, "generator", ctx.child(iteration=2))
+    assert calls["n"] == 2
+    assert first.would_have_cached is False
+    assert second.cache_hit is False
+    assert second.would_have_cached is True
+
+
+def test_content_cache_flag_reuses_a_repeated_prompt(ctx, monkeypatch):
+    ctx.config["llm"]["content_cache_enabled"] = True
+    calls = {"n": 0}
+
+    def fake(*args, **kwargs):
+        calls["n"] += 1
+        return _ok()
+
+    monkeypatch.setattr("patentagent.llm.dispatch_completion", fake)
+    messages = [{"role": "user", "content": "same"}]
+    call_llm("naive_refine", messages, "generator", ctx)
+    second = call_llm("naive_refine", messages, "generator", ctx.child(iteration=2))
+    assert calls["n"] == 1
+    assert second.cache_hit is True
+    assert second.cost_usd == 0
+
+
+def test_judge_uses_default_temperature(ctx, monkeypatch):
+    seen = {}
+
+    def fake(model, messages, temperature, max_tokens, response_format):
+        seen["temperature"] = temperature
+        return _ok(text='{"winner": "tie"}', input_tokens=20, output_tokens=10)
+
+    monkeypatch.setattr("patentagent.llm.dispatch_completion", fake)
+    result = call_llm(
+        "judge",
+        [{"role": "user", "content": "compare"}],
+        "judge",
+        ctx.child(condition="score_guided_vs_single", iteration=1),
+        response_format={"type": "json_object"},
+    )
+    assert seen["temperature"] is None
+    assert result.temperature_applied is False
+    meta = (ctx.run_dir() / "metadata.json").read_text(encoding="utf-8")
+    assert "default_temperature" in meta
 
 
 def test_budget_blocks_before_dispatch(ctx, monkeypatch):

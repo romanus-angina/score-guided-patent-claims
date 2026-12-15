@@ -6,7 +6,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 
-from patentagent.analysis.common import iter_local, require_states
+from patentagent.analysis.common import iter_calls, iter_local, require_states
 from patentagent.analysis.figures import apply_style, save
 from patentagent.analysis.stats import fmt, write_csv, write_latex
 from patentagent.storage import read_json
@@ -67,8 +67,14 @@ def run_e4(run_dir: Path, results: Path, config: dict, root: Path) -> dict:
     )
     _plot(states, rows, results / "e4_tokens.pdf", config)
     cache = _cache_stats(run_dir)
+    prompts = _prompt_repeat_stats(run_dir)
     concurrency = _concurrency(root, results)
-    return {"early_stop": rows, "element_cache": cache, "concurrency": concurrency}
+    return {
+        "early_stop": rows,
+        "element_cache": cache,
+        "prompt_would_have_cached": prompts,
+        "concurrency": concurrency,
+    }
 
 
 def _plot(states: list[dict], rows: list[dict], path: Path, config: dict) -> None:
@@ -124,6 +130,17 @@ def _cache_stats(run_dir: Path) -> dict:
         else "Element cache has no recorded lookups."
     )
     return stats
+
+
+def _prompt_repeat_stats(run_dir: Path) -> dict:
+    rows = [row for row in iter_calls(run_dir) if not row.get("error")]
+    if not rows:
+        print("No calls to measure a prompt-level cache rate.")
+        return {"n": 0, "would_have_cached": 0, "rate": None}
+    flagged = sum(1 for row in rows if row.get("would_have_cached"))
+    rate = flagged / len(rows)
+    print(f"Prompt-level would_have_cached rate: {rate:.3f} ({flagged}/{len(rows)})")
+    return {"n": len(rows), "would_have_cached": flagged, "rate": rate}
 
 
 def _concurrency(root: Path, results: Path) -> dict:

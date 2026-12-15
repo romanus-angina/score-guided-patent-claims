@@ -92,6 +92,11 @@ def _instructions(priority: dict[str, Any], components: dict[str, Any], dkg: dic
     return lines
 
 
+def _recent_block(recent_attempts: list[str] | None) -> str:
+    body = "\n".join(f"- {line}" for line in recent_attempts) if recent_attempts else "- (none)"
+    return "\n\nRecent edit attempts:\n" + body
+
+
 def compile_edit(
     patent: dict[str, Any],
     claim: str,
@@ -100,6 +105,7 @@ def compile_edit(
     components: dict[str, Any],
     constraints: list[str],
     run_ctx,
+    recent_attempts: list[str] | None = None,
 ) -> list[dict[str, str]]:
     with timed("compile", run_ctx):
         edits = _instructions(priority, components, dkg)
@@ -113,6 +119,7 @@ def compile_edit(
             + ("\n".join(edits) if edits else "- Make no substantive change.")
             + "\n\nCompliance constraints:\n"
             + constraint_text
+            + _recent_block(recent_attempts)
             + "\n\nNovelty-bearing disclosure entities:\n"
             + _novelty_lines(dkg)
             + f"\n\nTitle: {patent.get('title', '')}\n"
@@ -151,7 +158,12 @@ def initial_messages(patent: dict[str, Any], dkg: dict[str, Any]) -> list[dict[s
     ]
 
 
-def naive_messages(patent: dict[str, Any], claim: str, constraints: list[str]) -> list[dict[str, str]]:
+def naive_messages(
+    patent: dict[str, Any],
+    claim: str,
+    constraints: list[str],
+    recent_attempts: list[str] | None = None,
+) -> list[dict[str, str]]:
     constraint_text = "\n".join(f"- {item}" for item in constraints) or "- (none)"
     return [
         {
@@ -166,6 +178,7 @@ def naive_messages(patent: dict[str, Any], claim: str, constraints: list[str]) -
                 "Return only the full edited claim.\n\n"
                 "Compliance constraints:\n"
                 + constraint_text
+                + _recent_block(recent_attempts)
                 + f"\n\nTitle: {patent.get('title', '')}\n"
                 + f"Summary: {patent.get('summary', '')}\n"
                 + f"Description: {patent.get('description', '')}\n\n"

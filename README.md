@@ -86,10 +86,11 @@ runs/<run-id>/dkg/<patent>.json
 runs/<run-id>/patents/<patent>/initial.json
 runs/<run-id>/patents/<patent>/{single,naive,score_guided}.json
 runs/<run-id>/judgments/<patent>.json
-runs/cache/                        prompt cache, shared by every run
+runs/<run-id>/resume/              crash-resume cache for that run
+runs/cache/                        dev-only content cache, off unless content_cache_enabled
 ```
 
-A cache hit logs `cache_hit: true`, the lookup latency, and `cost_usd: 0`. Set `llm.cache_enabled: false` to disable it. The concurrency sweep disables it for the measured edits.
+The resume cache is keyed by run, patent, condition, iteration, stage, and attempt. It replays a call that already finished if the process died before the iteration was saved. A repeated prompt in a later iteration is a new API call. Each call logs `would_have_cached` when that prompt hash has already appeared in the same run, which is the prompt-level hit rate E4 reports. `llm.content_cache_enabled` turns on the old prompt cache for development and is false for the full run. `llm.cache_enabled: false` disables the resume cache. The concurrency sweep turns it off for the measured edits.
 
 `data/processed/patents.jsonl` is the pipeline input and contains no claims. `data/processed/held_out_claims.jsonl` is read only by the judge and the analysis. `data/raw/` and `runs/` are gitignored.
 
@@ -124,7 +125,7 @@ The submitted score-guided claim is the best-U claim. The last-iteration claim i
 
 The paper leaves several implementation choices unspecified, and this project changes others on purpose.
 
-- The orchestrator is rule-based. Sharma uses an LLM orchestrator. Headroom is `1 - score` for B, N, F, and D, and the score itself for A and K. Stagnation is computed per metric, because a single global factor would not change which metrics are selected. `priority = headroom * (0.5 + 0.5 * stagnation)`. PRESERVE means that metric's contribution to U fell by more than `preserve_drop` on the last iteration (for A and K, a higher raw score is a worse contribution). PRESERVE takes precedence over IMPROVE.
+- The orchestrator is rule-based. Sharma uses an LLM orchestrator. Headroom is `1 - score` for B, N, F, and D, and the score itself for A and K. Stagnation is computed per metric, because a single global factor would not change which metrics are selected. `priority = headroom * (0.5 + 0.5 * stagnation)`. PRESERVE means that metric's contribution to U fell by more than `preserve_drop` on the last iteration (for A and K, a higher raw score is a worse contribution). PRESERVE takes precedence over IMPROVE. A no-op edit puts its IMPROVE targets in a tabu set for the next `tabu_iterations` (3) iterations, and the refiner is given the next-ranked metrics, including one immediate retry. After that filter, the lowest higher-is-better metric whose headroom exceeds `forced_improve_headroom` (0.2) is placed in IMPROVE at least once every `forced_improve_every` (3) iterations. On the valve-seal smoke claim that metric is F.
 - Triples come from one LLM extraction call, not OpenIE. Entity types are the fixed list in `dkg.entity_types`. Names are lowercased and the head noun is lemmatized.
 - The novelty subgraph G_N is the induced subgraph on the `novelty_top_k` nodes with the highest betweenness centrality in the undirected graph, plus their direct neighbors.
 - Iteration count is 30, not 100. The live convergence threshold is 0 so every logged trajectory is complete. E4 replays early stopping offline for eps in `{0, 0.001, 0.0025, 0.005, 0.01, 0.02}` with patience 3. A replay stops when the last three utility deltas are all `<= eps`.
@@ -136,7 +137,7 @@ The paper leaves several implementation choices unspecified, and this project ch
 - Fidelity is the fraction of seven boolean checks: preamble, transition, at least one element, antecedent basis, consistent terminology, single sentence, and element order. Introducers are `a`, `an`, `one or more`, `at least one`, and `a plurality of`.
 - Abstraction is `sigmoid(k * (r - r0))` with `k = 4` and `r0 = 0.45`, chosen so `data/reference/chair_example.txt` scores A < 0.2. The functional-verb list is in config. A verb on that list counts, as does any other non-auxiliary verb whose subject is not a structural noun. Structural nouns are claim entities whose DKG type is component, material, or user_interface, or whose WordNet hypernym chain hits `artifact.n.01`.
 - The three conditions share one initial claim. Naive edits see the description and the instruction "Improve this patent claim." They do not see scores. Compliance runs every 10 iterations for both loops, and its issues are appended as constraints.
-- The judge compares the score-guided best-U claim, the naive last claim, and the single-shot claim. Each pair is shown twice with the order swapped. A condition wins only if it wins both orders. Filed-claim coverage uses held-out Claim 1 noun chunks and is not an input to the loop.
+- The judge compares the score-guided best-U claim, the naive last claim, and the single-shot claim. Each pair is shown twice with the order swapped. A condition wins only if it wins both orders. Identical claims after normalization are recorded as a tie and the judge is not called. The judge model does not accept temperature, so those calls use the provider default and judge responses are cached by patent, pair, and order. Filed-claim coverage is not an input to the loop. It reports recall, precision, and F1 in a lenient form (lemma, normalized surface, or embedding) and a strict form (lemma only).
 - `best_of_n` can sample `max_iters` drafts at temperature 0.7 and keep the highest U. It is implemented and disabled (`best_of_n.enabled: false`).
 - `data/reference/sharma_table2.csv` contains the two percent changes stated in the public abstract (breadth +29.7%, abstraction risk -40.9%). Absolute Table II cells are blank until the paper table is pasted over that file. E1 prints those columns as blank rather than inventing them.
 - `data/reference/chair_example.txt` is a short structural chair claim used to anchor abstraction. Replace it if you have a different reference claim, then rerun the metric tests and retune `abstraction.k` and `abstraction.r0` if A is no longer below 0.2.
