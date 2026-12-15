@@ -1,0 +1,19 @@
+{
+  "seed": 425,
+  "n_per_domain": 10,
+  "max_description_tokens": 6000,
+  "decision": "ACCEPTED",
+  "domains": {
+    "computing": [
+      "G06F"
+    ],
+    "telecom": [
+      "H04L",
+      "H04W"
+    ],
+    "mechanical": [
+      "F16"
+    ]
+  },
+  "n_written": 30
+}
