@@ -1,0 +1,216 @@
+# Researcher-chosen constants live in this file. Do not hard-code them in Python.
+# Prices were fixed on Dec 14, 2026. Cost accounting uses this table, not LiteLLM's prices.
+
+models:
+  generator: "openai/gpt-4.1-mini"        # all pipeline calls; same family as the paper's GPT-4.1
+  judge: "anthropic/claude-sonnet-5-5"    # outside judge, different provider
+
+prices:   # USD per 1M tokens
+  openai/gpt-4.1-mini:
+    input_per_1m: 0.40
+    output_per_1m: 1.60
+  anthropic/claude-sonnet-5-5:
+    input_per_1m: 2.00
+    output_per_1m: 10.00
+
+budget_usd:   # hard cap per provider, summed across every run under runs/
+  openai: 8.00
+  anthropic: 8.00
+
+llm:
+  temperature: 0.0
+  cache_enabled: true
+  max_retries: 6
+  backoff_base_s: 1.0
+  backoff_max_s: 32.0
+  jitter_s: 0.4
+  token_overhead_per_message: 4     # added to the tiktoken count when estimating pre-call cost
+  input_token_margin: 1.05          # scale the input estimate so the pre-call check is conservative
+  encoding: "cl100k_base"
+  max_tokens:
+    dkg_extract: 2500
+    initial_claim: 900
+    naive_refine: 900
+    score_guided_refine: 900
+    best_of_n: 900
+    compliance: 700
+    judge: 900
+    json_repair: 900
+    default: 900
+
+data:
+  hf_dataset: "HUPD/hupd"
+  # January 2016 is the HUPD sample archive. fallback_years is used only if a domain
+  # still has fewer than n_per_domain short accepted applications after that sample.
+  metadata_url: "https://huggingface.co/datasets/HUPD/hupd/resolve/main/hupd_metadata_jan16_2022-02-22.feather"
+  sample_archive_url: "https://huggingface.co/datasets/HUPD/hupd/resolve/main/data/sample-jan-2016.tar.gz"
+  full_metadata_url: "https://huggingface.co/datasets/HUPD/hupd/resolve/main/hupd_metadata_2022-02-22.feather"
+  year_archive_template: "https://huggingface.co/datasets/HUPD/hupd/resolve/main/data/{year}.tar.gz"
+  fallback_years: [2018]
+  n_per_domain: 10
+  max_description_tokens: 6000
+  seed: 425
+  decision: "ACCEPTED"              # case-insensitive exact match; CONT-ACCEPTED is excluded
+  domains:
+    computing: ["G06F"]
+    telecom: ["H04L", "H04W"]
+    mechanical: ["F16"]
+  # Token cap is applied to the concatenation of these JSON fields, in order.
+  description_token_fields: ["summary", "full_description"]
+
+dkg:
+  novelty_top_k: 8
+  include_neighbors: true           # G_N is the induced subgraph of the top-k nodes plus their neighbors
+  max_triples: 40                   # extraction prompt cap so graphs stay small enough to inspect
+  entity_types: [component, signal, data, operation, material, user_interface, other]
+
+claim:
+  transitions:
+    - "consisting essentially of"
+    - "consisting of"
+    - "comprising"
+    - "including"
+
+metrics:
+  # B and K are unweighted means of three parts. Those equal weights are specified, not tuned.
+  breadth:
+    modifier_norm: 3.0              # modifiers per noun that drive modifier sparsity to 0
+    modifier_deps: [amod, compound, nummod, advmod, prep]
+    min_effective_similarity: 0.5
+    # If any changed entity is below min_effective_similarity, multiply mean similarity by that minimum.
+    effective_penalty: multiply_by_min
+    missing_synset_generality: 0.5  # nouns WordNet cannot place
+    # Synsets missing from Brown get this count. 1 matches the rarest observed noun.
+    missing_in_brown_count: 1.0
+    empty_lexical: 0.0              # claim with no nouns
+    empty_modifier: 0.0
+    empty_effective: 0.0
+  novelty:
+    node_match_threshold: 0.75
+    empty_score: 0.0
+  detectability:
+    default_observability: 0.5
+    # Embedding match to a category name is used only at or above this cosine.
+    observability_min_similarity: 0.35
+    table: "patentagent/metrics/observability_table.yaml"
+    empty_score: 0.5
+  abstraction:
+    # A = sigmoid(k * (r - r0)), r = functional_verbs / (structural_nouns + 1).
+    # Tuned so data/reference/chair_example.txt scores A < 0.2. Re-checked by tests.
+    k: 4.0
+    r0: 0.45
+    structural_count: unique_lemmas
+    structural_types: [component, material, user_interface]
+    artifact_synset: "artifact.n.01"
+    functional_verbs:
+      - determine
+      - compute
+      - calculate
+      - enable
+      - facilitate
+      - optimize
+      - manage
+      - process
+      - analyze
+      - generate
+      - provide
+      - perform
+      - control
+      - monitor
+      - detect
+      - identify
+      - select
+      - adjust
+      - configure
+      - cause
+      - allow
+      - support
+      - receive
+      - transmit
+      - store
+      - execute
+      - implement
+      - utilize
+      - use
+  complexity:
+    length_norm: 150
+    depth_norm: 12
+    clause_norm: 4
+    clause_markers: ["wherein", "whereby", "such that"]
+  fidelity:
+    checks: [preamble, transition, has_element, antecedent_basis, consistent_terminology, single_sentence, element_order]
+    introducers: ["a plurality of", "at least one", "one or more", "an", "a"]
+    referencers: ["said", "the"]
+
+orchestrator:
+  metrics: [B, N, F, D, A, K]
+  higher_is_better: [B, N, F, D]
+  stagnation_eps: 0.01             # mean improvement at or above this is treated as not stagnant
+  stagnation_window: 3
+  n_improve: 2
+  preserve_drop: 0.03              # drop in utility contribution (not raw A/K) that triggers PRESERVE
+  stagnation_floor: 0.5            # priority = headroom * (floor + span * stagnation)
+  stagnation_span: 0.5
+  # PRESERVE wins over IMPROVE when both would apply.
+
+loop:
+  max_iters: 30
+  # 0 disables early stopping so logged trajectories always have max_iters edits.
+  # Offline replay in E4 tries the other thresholds. --stop-eps overrides this.
+  convergence_eps: 0.0
+  convergence_patience: 3
+  compliance_every: 10
+
+best_of_n:
+  enabled: false
+  temperature: 0.7                  # N independent drafts, N = max_iters, pick the highest U
+
+judge:
+  judge_context_tokens: 800         # title + summary are truncated to this many tokens
+  gaming_b_delta: 0.05
+  entity_match_threshold: 0.75
+  criteria:
+    - protects_inventive_concept
+    - appropriately_broad
+    - clear_and_definite
+    - survives_101_112
+
+review:
+  n_manual: 10
+  seed: 425
+
+concurrency:
+  patents: 8
+  iters: 10
+  levels: [1, 2, 4, 8]
+  run_id: concurrency
+
+smoke:
+  iterations: 5
+  run_id: smoke
+
+estimate:
+  # Planning token counts for estimate-cost. Measured runs use API usage fields.
+  tokens:
+    dkg_extract: {input: 4500, output: 1200}
+    initial_claim: {input: 4800, output: 350}
+    naive_refine: {input: 3200, output: 350}
+    score_guided_refine: {input: 3800, output: 350}
+    compliance: {input: 1800, output: 250}
+    judge: {input: 1600, output: 350}
+    best_of_n: {input: 4800, output: 350}
+
+analysis:
+  bootstrap_resamples: 10000
+  bootstrap_seed: 425
+  early_stop_eps: [0, 0.001, 0.0025, 0.005, 0.01, 0.02]
+  early_stop_patience: 3
+  figure_width_in: 3.5
+  figure_height_in: 2.4
+  font_pt: 8
+  amdahl_s: [2, 10, .inf]
+
+embedding:
+  model: "sentence-transformers/all-MiniLM-L6-v2"
+  spacy_model: "en_core_web_sm"
+  batch_size: 32

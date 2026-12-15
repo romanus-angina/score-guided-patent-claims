@@ -1,0 +1,12 @@
+.env
+data/raw/
+runs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.mypy_cache/
+*.egg-info/
+.ipynb_checkpoints/
+.DS_Store
