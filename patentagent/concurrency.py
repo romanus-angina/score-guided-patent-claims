@@ -1,0 +1,92 @@
+"""Concurrency sweep for the score-guided loop. Cache is disabled on the measured edits."""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import time
+from typing import Any
+
+from patentagent.dkg import dkg_path, extract_dkg
+from patentagent.llm import RunContext
+from patentagent.loop import ensure_initial, run_condition
+from patentagent.storage import write_json
+
+
+def _copy_setup(source: RunContext, dest: RunContext, patents: list[dict[str, Any]]) -> None:
+    for patent in patents:
+        patent_id = str(patent["id"])
+        src_dkg = dkg_path(source, patent_id)
+        dst_dkg = dkg_path(dest, patent_id)
+        dst_dkg.parent.mkdir(parents=True, exist_ok=True)
+        if src_dkg.exists():
+            shutil.copyfile(src_dkg, dst_dkg)
+        src_initial = source.run_dir() / "patents" / patent_id / "initial.json"
+        dst_initial = dest.run_dir() / "patents" / patent_id / "initial.json"
+        if src_initial.exists():
+            dst_initial.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_initial, dst_initial)
+
+
+async def _level(level: int, patents: list[dict[str, Any]], base: RunContext, setup: RunContext) -> dict[str, Any]:
+    config = dict(base.config)
+    config["llm"] = dict(base.config["llm"])
+    config["llm"]["cache_enabled"] = False
+    config["loop"] = dict(base.config["loop"])
+    config["loop"]["max_iters"] = int(base.config["concurrency"]["iters"])
+    config["loop"]["convergence_eps"] = 0.0
+    ctx = RunContext(
+        run_id=f"{base.config['concurrency']['run_id']}_c{level}",
+        config=config,
+        root=base.resolved_root(),
+    )
+    _copy_setup(setup, ctx, patents)
+
+    async def one(patent: dict[str, Any]) -> None:
+        async with semaphore:
+            await asyncio.to_thread(_one_sync, patent, ctx)
+
+    semaphore = asyncio.Semaphore(level)
+    started = time.perf_counter()
+    await asyncio.gather(*(one(patent) for patent in patents))
+    wall = time.perf_counter() - started
+    iterations = len(patents) * int(config["loop"]["max_iters"])
+    return {
+        "concurrency": level,
+        "patents": len(patents),
+        "iterations": iterations,
+        "wall_s": wall,
+        "iterations_per_minute": (iterations / wall * 60.0) if wall else None,
+        "n_429": int(ctx.stats.get("n_429", 0)),
+        "rate_limit_wait_s": float(ctx.stats.get("rate_limit_wait_s", 0.0)),
+    }
+
+
+def _one_sync(patent: dict[str, Any], ctx: RunContext) -> None:
+    from patentagent.dkg import extract_dkg as build
+    from patentagent.loop import ensure_initial as initial
+
+    dkg = build(patent, ctx)
+    initial_claim = initial(patent, dkg, ctx)
+    run_condition(patent, dkg, initial_claim, "score_guided", ctx, stop_eps=0.0)
+
+
+def sweep(patents: list[dict[str, Any]], run_ctx: RunContext) -> dict[str, Any]:
+    settings = run_ctx.config["concurrency"]
+    chosen = patents[: int(settings["patents"])]
+    if len(chosen) < int(settings["patents"]):
+        print(f"Only {len(chosen)} patents are available; the config asked for {settings['patents']}.")
+    setup = run_ctx.child(run_id=f"{settings['run_id']}_setup")
+    for patent in chosen:
+        dkg = extract_dkg(patent, setup)
+        ensure_initial(patent, dkg, setup)
+    levels = []
+    for level in settings["levels"]:
+        print(f"Concurrency {level}")
+        levels.append(asyncio.run(_level(int(level), chosen, run_ctx, setup)))
+        print(levels[-1])
+    summary = {"levels": levels}
+    path = run_ctx.resolved_root() / "runs" / settings["run_id"] / "summary.json"
+    write_json(path, summary)
+    print(f"Wrote {path}")
+    return summary
