@@ -1,0 +1,54 @@
+# Hand-built observability categories. Score is in [0.1, 1.0].
+# Keyword match is whole-word. The longest matching keyword wins; ties keep the higher score.
+# This table is a researcher choice. Sharma (2026) does not publish one.
+categories:
+  - {id: mechanical_housing, score: 0.95, keywords: [housing, enclosure, casing, chassis, frame, shell]}
+  - {id: mechanical_fastener, score: 0.95, keywords: [bolt, screw, rivet, fastener, nut, washer, nail]}
+  - {id: mechanical_linkage, score: 0.90, keywords: [lever, linkage, gear, cam, shaft, axle, bearing, hinge]}
+  - {id: wheel_roller, score: 0.95, keywords: [wheel, roller, tire, caster]}
+  - {id: valve_nozzle, score: 0.90, keywords: [valve, nozzle, orifice, spout]}
+  - {id: conduit, score: 0.90, keywords: [pipe, tube, conduit, hose, duct, manifold]}
+  - {id: actuator, score: 0.90, keywords: [motor, actuator, solenoid, piston, engine]}
+  - {id: battery, score: 0.95, keywords: [battery, electrochemical cell]}
+  - {id: antenna, score: 0.92, keywords: [antenna, aerial]}
+  - {id: physical_sensor, score: 0.88, keywords: [sensor, accelerometer, gyroscope, thermometer, transducer]}
+  - {id: camera_optics, score: 0.90, keywords: [camera, lens, imager, aperture]}
+  - {id: display_device, score: 0.90, keywords: [display, screen, monitor, touchscreen]}
+  - {id: audio_device, score: 0.86, keywords: [speaker, microphone, earpiece]}
+  - {id: input_control, score: 0.90, keywords: [button, keyboard, switch, knob, pedal]}
+  - {id: connector, score: 0.90, keywords: [connector, plug, socket, terminal, jack]}
+  - {id: cable_wire, score: 0.90, keywords: [cable, wire, harness, busbar]}
+  - {id: circuit_board, score: 0.82, keywords: [circuit board, pcb, substrate, interposer]}
+  - {id: processor_chip, score: 0.72, keywords: [processor, cpu, gpu, microcontroller, asic, fpga]}
+  - {id: memory_device, score: 0.70, keywords: [memory, ram, rom, flash, hard disk, storage device]}
+  - {id: electronic_circuit, score: 0.76, keywords: [amplifier, resistor, capacitor, inductor, transistor, oscillator]}
+  - {id: electrode_probe, score: 0.84, keywords: [electrode, probe, catheter]}
+  - {id: vehicle, score: 0.95, keywords: [vehicle, automobile, aircraft, drone, bicycle]}
+  - {id: container_vessel, score: 0.86, keywords: [container, tank, reservoir, bottle, chamber]}
+  - {id: furniture_structure, score: 0.95, keywords: [chair, seat, backrest, armrest, leg, cushion, seat pan]}
+  - {id: bulk_material, score: 0.80, keywords: [metal, polymer, alloy, ceramic, glass, wood, fabric, resin]}
+  - {id: coating_layer, score: 0.72, keywords: [coating, film, plating, laminate]}
+  - {id: fluid, score: 0.74, keywords: [fluid, liquid, gas, coolant, lubricant]}
+  - {id: user_interface, score: 0.62, keywords: [user interface, graphical interface, gui, menu, icon]}
+  - {id: pixel_glyph, score: 0.58, keywords: [pixel, glyph, sprite]}
+  - {id: physical_signal, score: 0.60, keywords: [signal, waveform, pulse, voltage, current]}
+  - {id: network_packet, score: 0.55, keywords: [packet, datagram, message]}
+  - {id: network_device, score: 0.64, keywords: [transceiver, modem, router, gateway, network interface]}
+  - {id: document_file, score: 0.42, keywords: [file, document, record, log]}
+  - {id: database, score: 0.40, keywords: [database, schema]}
+  - {id: media_object, score: 0.55, keywords: [image, video, photograph, audio clip]}
+  - {id: measurement_value, score: 0.58, keywords: [measurement, reading, sample]}
+  - {id: identifier, score: 0.38, keywords: [identifier, address, pointer, handle]}
+  - {id: software_code, score: 0.28, keywords: [instruction, source code, program, firmware, software]}
+  - {id: algorithm, score: 0.24, keywords: [algorithm, heuristic, routine]}
+  - {id: model_weight, score: 0.18, keywords: [weight, embedding, feature vector, coefficient, parameter]}
+  - {id: learned_model, score: 0.22, keywords: [neural network, classifier, language model]}
+  - {id: abstract_data, score: 0.30, keywords: [data, dataset, information, payload]}
+  - {id: metadata, score: 0.26, keywords: [metadata, annotation]}
+  - {id: user_profile, score: 0.20, keywords: [preference, profile, setting, credential]}
+  - {id: score_value, score: 0.18, keywords: [score, rank, rating]}
+  - {id: policy, score: 0.16, keywords: [policy, rule, criterion, constraint]}
+  - {id: intent_goal, score: 0.14, keywords: [intent, goal, objective, purpose]}
+  - {id: abstract_relation, score: 0.20, keywords: [relationship, association, mapping]}
+  - {id: business_object, score: 0.15, keywords: [transaction, workflow, invoice, account]}
+  - {id: abstract_unit, score: 0.12, keywords: [function block, logic unit, processing unit]}
