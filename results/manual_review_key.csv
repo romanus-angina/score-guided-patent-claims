@@ -1,0 +1,7 @@
+patent_id,X,Y,Z,run_id,overlap
+14993530,score_guided,single,naive,main,yes
+15002591,score_guided,naive,single,main,
+15005206,single,score_guided,naive,main,
+14904639,score_guided,single,naive,main,
+14907132,single,score_guided,naive,main,
+14990593,single,score_guided,naive,main,

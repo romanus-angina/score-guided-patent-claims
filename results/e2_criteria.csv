@@ -1,0 +1,13 @@
+criterion,condition,mean,n
+protects_inventive_concept,score_guided,3.8365384615384617,104
+protects_inventive_concept,single,3.9705882352941178,102
+protects_inventive_concept,naive,3.9150943396226414,106
+appropriately_broad,score_guided,2.9134615384615383,104
+appropriately_broad,single,3.088235294117647,102
+appropriately_broad,naive,3.207547169811321,106
+clear_and_definite,score_guided,3.125,104
+clear_and_definite,single,3.480392156862745,102
+clear_and_definite,naive,3.7264150943396226,106
+survives_101_112,score_guided,3.5,104
+survives_101_112,single,3.588235294117647,102
+survives_101_112,naive,3.7169811320754715,106
