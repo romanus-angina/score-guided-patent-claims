@@ -14,7 +14,7 @@ prices:   # USD per 1M tokens
     output_per_1m: 10.00
 
 budget_usd:   # hard cap per provider, summed across every run under runs/
-  openai: 8.00
+  openai: 12.00                  # raised from 8 after the 20-iteration run; measured cost does not leave room for 30 iterations under 8
   anthropic: 8.00
 
 llm:
@@ -197,14 +197,15 @@ concurrency:
   run_id: concurrency
 
 full_run:
-  run_id: main
-  preflight_run_id: preflight
+  run_id: full
+  preflight_run_id: preflight_full
   preflight_iters: 3
   concurrency: 8                     # patents in flight. Recorded in the run metadata.
-  max_iters: 20
-  fallback_iters: 15                 # used when the preflight projection exceeds the cap
-  projection_cap_minutes: 45
+  max_iters: 30                      # designed full iteration count. loop.max_iters stays the estimate default.
+  fallback_iters: 30                 # this run keeps 30 iterations even if the projection is long
+  projection_cap_minutes: 180
   score_workers: 0                   # 0 means one process-pool worker per core
+  reuse_run_id: main                 # copy disclosure graphs and initial claims from the 20-iteration run
 
 smoke:
   iterations: 5

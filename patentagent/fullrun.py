@@ -56,9 +56,13 @@ async def _pipeline(patents: list[dict[str, Any]], config: dict[str, Any], root:
     ordered = interleave_by_domain(patents, domains)
     phases: dict[str, float] = {}
 
+    pipeline_started = time.perf_counter()
     pre_iters = int(settings["preflight_iters"])
     pre_config = _with_iters(config, pre_iters)
     pre_ctx = RunContext(run_id=str(settings["preflight_run_id"]), config=pre_config, root=root)
+    reused = _reuse_prior(root, settings.get("reuse_run_id"), pre_ctx, ordered)
+    if reused:
+        print(f"Reused {reused} disclosure graphs and initial claims from {settings.get('reuse_run_id')}", flush=True)
     started = time.perf_counter()
     print(
         f"Preflight: patent {ordered[0]['id']} ({ordered[0].get('domain')}), "
@@ -94,6 +98,7 @@ async def _pipeline(patents: list[dict[str, Any]], config: dict[str, Any], root:
 
     main_config = _with_iters(config, max_iters)
     ctx = RunContext(run_id=str(settings["run_id"]), config=main_config, root=root)
+    _reuse_prior(root, settings.get("reuse_run_id"), ctx, ordered)
     _reuse_setup(pre_ctx, ctx, str(ordered[0]["id"]))
     _note(
         ctx,
@@ -127,12 +132,15 @@ async def _pipeline(patents: list[dict[str, Any]], config: dict[str, Any], root:
         for patent in ordered
         if _finished(ctx, str(patent["id"]), "score_guided")
     ]
-    sweep_patents = finished[: int(config["concurrency"]["patents"])]
-    outcomes = await asyncio.gather(
-        _timed("judge", judge_run_async(finished, ctx)),
-        _timed("concurrency_sweep", sweep_async(sweep_patents, ctx, setup_from=ctx)),
-        return_exceptions=True,
-    )
+    sweep_summary = root / "runs" / "concurrency" / "summary.json"
+    tasks = [_timed("judge", judge_run_async(finished, ctx))]
+    if sweep_summary.exists():
+        print("Keeping the existing concurrency sweep.", flush=True)
+        phases["concurrency_sweep"] = 0.0
+    else:
+        sweep_patents = finished[: int(config["concurrency"]["patents"])]
+        tasks.append(_timed("concurrency_sweep", sweep_async(sweep_patents, ctx, setup_from=ctx)))
+    outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     errors = [outcome for outcome in outcomes if isinstance(outcome, Exception)]
     for error in errors:
         print(f"Phase failed: {error}", flush=True)
@@ -141,9 +149,68 @@ async def _pipeline(patents: list[dict[str, Any]], config: dict[str, Any], root:
     started = time.perf_counter()
     export_review(finished, ctx)
     phases["manual_review"] = _phase("manual_review", started)
-    total = sum(phases.values())
-    print(f"Pipeline elapsed {total:.1f}s ({total / 60:.1f} min)", flush=True)
+    phases["wall_clock"] = time.perf_counter() - pipeline_started
+    print(
+        f"Pipeline wall clock {phases['wall_clock']:.1f}s ({phases['wall_clock'] / 60:.1f} min)",
+        flush=True,
+    )
     write_json(ctx.run_dir() / "phases.json", phases)
+    _write_run_facts(root, ctx, ordered, phases)
+    from patentagent.analysis import run_all
+
+    run_all(ctx.run_dir(), root / "results", config, root)
+
+
+def _reuse_prior(root: Path, source_id: Any, dest: RunContext, patents: list[dict[str, Any]]) -> int:
+    if not source_id:
+        return 0
+    source = RunContext(run_id=str(source_id), config=dest.config, root=root)
+    copied = 0
+    for patent in patents:
+        patent_id = str(patent["id"])
+        src_dkg = dkg_path(source, patent_id)
+        graph = read_json(src_dkg, None)
+        if not isinstance(graph, dict) or not graph.get("nodes"):
+            continue
+        _reuse_setup(source, dest, patent_id)
+        copied += 1
+    return copied
+
+
+def _write_run_facts(root: Path, ctx: RunContext, ordered: list[dict[str, Any]], phases: dict[str, float]) -> None:
+    from collections import Counter
+
+    finished = [patent for patent in ordered if _finished(ctx, str(patent["id"]), "score_guided")]
+    counts = Counter(str(patent.get("domain")) for patent in finished)
+    missed = [patent for patent in ordered if patent not in finished]
+    lines = [
+        "# Run facts outside the analysis tables",
+        "",
+        "`NUMBERS.md` and `numbers.json` are the statistical source. These wall-clock facts are not in those files.",
+        "",
+        f"- Run id: {ctx.run_id}. Iterations: {ctx.config['loop']['max_iters']}. Concurrency: {ctx.config['full_run']['concurrency']}.",
+        f"- Preflight elapsed {phases.get('preflight', 0):.1f}s.",
+        f"- Main run elapsed {phases.get('main', 0) / 60:.1f} min.",
+        f"- Judge elapsed {phases.get('judge', 0) / 60:.1f} min. The concurrency sweep from the earlier run was kept.",
+        f"- Pipeline wall clock {phases.get('wall_clock', 0) / 60:.1f} min. This does not double-count the overlapping judge and sweep.",
+        f"- Finished patents: {len(finished)}. " + ", ".join(f"{domain} {counts[domain]}" for domain in counts) + ".",
+    ]
+    if missed:
+        lines.append(
+            "- Unfinished patents: " + ", ".join(f"{patent['id']} ({patent.get('domain')})" for patent in missed) + "."
+        )
+    lines.extend(
+        [
+            "- The judged score-guided claim is the best-U claim. There is no final-versus-best-U judge pair. Coverage compares each condition with filed Claim 1.",
+            "- Manual rank columns are empty. Do not report human agreement.",
+            "- Disclosure graphs and initial claims were copied from the earlier 20-iteration run when they already existed.",
+            "",
+        ]
+    )
+    path = root / "results" / "RUN_FACTS.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Wrote {path}", flush=True)
 
 
 def _with_iters(config: dict[str, Any], iters: int) -> dict[str, Any]:
